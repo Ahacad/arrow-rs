@@ -118,6 +118,10 @@ impl StreamDecoder {
     ///
     /// [`Buffer::advance`] will be called on `buffer` for any consumed bytes.
     ///
+    /// Decoding stops at the EOS marker and leaves any bytes after it in `buffer`. Once
+    /// [`is_finished`](Self::is_finished) returns `true`, calling this method with a non-empty
+    /// `buffer` is an error.
+    ///
     /// The push-based interface facilitates integration with sources that yield arbitrarily
     /// delimited bytes ranges, such as a chunked byte stream received from object storage
     ///
@@ -171,7 +175,8 @@ impl StreamDecoder {
 
                         if size == 0 {
                             self.state = DecoderState::Finished;
-                            continue;
+                            // Leave any bytes after the EOS marker unread
+                            return Ok(None);
                         }
                         self.state = DecoderState::Message { size };
                     }
@@ -334,6 +339,11 @@ impl StreamDecoder {
 /// and alignment before decoding. Keeping a decoded batch with shared
 /// buffers alive also retains the input allocation, even after this reader is dropped.
 ///
+/// # Trailing bytes
+///
+/// Reading stops at the EOS marker, and any bytes after it are ignored. The input
+/// can therefore be larger than the stream, as is common for shared-memory segments.
+///
 /// # Errors
 ///
 /// Errors encountered while decoding the schema, leading dictionaries, or the
@@ -436,6 +446,8 @@ impl BufferStreamReader {
         // RecordBatch or on empty input); stash that eager batch.
         while decoder.schema().is_none() {
             if working.is_empty() {
+                // Report a truncated message as such, not as an empty stream
+                decoder.finish()?;
                 return Err(ArrowError::IpcError(
                     "Expected schema message, found empty stream.".to_string(),
                 ));
@@ -973,6 +985,59 @@ mod tests {
         assert!(matches!(err, ArrowError::IpcError(_)), "{err:?}");
         assert!(r.next().is_none());
         assert!(r.is_finished());
+    }
+
+    #[test]
+    fn buffer_stream_reader_ignores_bytes_after_eos() {
+        let (batch, schema) = make_int_batch(4);
+        for batches in [vec![], vec![batch]] {
+            let mut bytes = serialize_stream(&batches, schema.as_ref());
+            bytes.extend_from_slice(&[0xAB; 16]);
+            let mut r = BufferStreamReader::try_new(Buffer::from_vec(bytes)).unwrap();
+            assert_eq!(r.schema(), &schema);
+            let read = r.by_ref().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(read, batches);
+            assert!(r.is_finished());
+        }
+    }
+
+    #[test]
+    fn stream_decoder_leaves_bytes_after_eos() {
+        let (_, schema) = make_int_batch(0);
+        let mut bytes = serialize_stream(&[], schema.as_ref());
+        bytes.extend_from_slice(&[0xAB; 16]);
+        let mut buffer = Buffer::from_vec(bytes);
+        let mut decoder = StreamDecoder::new();
+        assert!(decoder.decode(&mut buffer).unwrap().is_none());
+        assert!(decoder.is_finished());
+        assert_eq!(buffer.as_slice(), &[0xAB; 16]);
+        let err = decoder.decode(&mut buffer).unwrap_err();
+        assert!(err.to_string().contains("Unexpected EOS"), "{err}");
+    }
+
+    #[test]
+    fn buffer_stream_reader_eos_before_schema_errors() {
+        // continuation marker followed by a zero length
+        let eos = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+        for trailing in [0, 16] {
+            let mut bytes = eos.to_vec();
+            bytes.resize(eos.len() + trailing, 0);
+            assert!(BufferStreamReader::try_new(Buffer::from_vec(bytes)).is_err());
+        }
+    }
+
+    #[test]
+    fn buffer_stream_reader_truncated_schema_errors() {
+        let (_, schema) = make_int_batch(0);
+        let bytes = serialize_stream(&[], schema.as_ref());
+        // cut in the continuation marker, the length, and the message
+        for len in [2, 6, 10] {
+            let err = BufferStreamReader::try_new(Buffer::from(&bytes[..len])).unwrap_err();
+            assert!(
+                err.to_string().contains("Unexpected End of Stream"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
